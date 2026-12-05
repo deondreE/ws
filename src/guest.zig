@@ -1,64 +1,117 @@
-//! The program that runs *inside* the VM.
+//! The programs that run *inside* the VM.
 //!
 //! There's no operating system in the guest yet, just 64-bit x86 machine
-//! code. boot.zig has already switched the CPU into 64-bit mode, so this is
-//! the first thing it runs. The program walks through a message one byte at
-//! a time and writes each byte to I/O port 0x3F8, the classic serial port
-//! (COM1).
+//! code. boot.zig has already switched the CPU into 64-bit mode, so these
+//! bytes are the first thing it runs.
+//!
+//! Guests talk to the host through two I/O ports:
+//!
+//!   0x3F8  serial port (COM1): each byte written is printed by ws
+//!   0x501  exit port: the byte written is the guest's exit code; the run ends
 //!
 //! Every `out` instruction stops the guest and hands control to our code
-//! (a "VM exit"). We print the byte and resume the guest. That loop is the
-//! heart of every virtual machine monitor.
-//!
-//! Assembly, with each instruction's offset from the start of the program:
-//!
-//!   +0x00  mov dx, 0x3F8            ; DX = serial port number
-//!   +0x04  lea rsi, [rip + message] ; RSI = address of the first character
-//!   +0x0B  next:
-//!          lodsb                    ; AL = byte at [RSI], then RSI += 1
-//!   +0x0C  test al, al              ; is it the 0 terminator?
-//!   +0x0E  jz done                  ; yes: jump to `hlt`
-//!   +0x10  out dx, al               ; write AL to the port -> VM exit
-//!   +0x11  jmp next                 ; go round again
-//!   +0x13  done:
-//!          hlt                      ; stop the CPU -> VM exit
-//!   +0x14  message: "...", 0
-//!
-//! `lea rsi, [rip + message]` finds the message *relative to the current
-//! instruction*, a 64-bit-only feature. So this program works wherever it's
-//! loaded; boot.zig picks the address.
+//! (a "VM exit"). That loop is the heart of every virtual machine monitor.
 
 const std = @import("std");
 
-/// I/O port the guest writes characters to.
 pub const serial_port: u16 = 0x3F8;
+pub const exit_port: u16 = 0x501;
 
-pub const message = "Hello from 64-bit long mode!\n";
-
-const code_len = 0x14;
-
-/// Distance from the end of the `lea` instruction (offset 0x0B) to the message.
-const message_offset: u32 = code_len - 0x0B;
-
-const code = [code_len]u8{
-    0x66, 0xBA, @truncate(serial_port), @truncate(serial_port >> 8), // mov dx, 0x3F8
-    0x48, 0x8D, 0x35, // lea rsi, [rip + ...
-    @truncate(message_offset),       @truncate(message_offset >> 8), // ... message_offset]
-    @truncate(message_offset >> 16), @truncate(message_offset >> 24),
-    0xAC, // lodsb
-    0x84, 0xC0, // test al, al
-    0x74, 0x03, // jz +3 (to hlt)
-    0xEE, // out dx, al
-    0xEB, 0xF8, // jmp -8 (to lodsb)
-    0xF4, // hlt
+pub const Program = struct {
+    name: []const u8,
+    description: []const u8,
+    image: []const u8,
 };
 
-/// The complete program: code followed by the 0-terminated message.
-pub const image = code ++ message.* ++ [_]u8{0};
+/// Every program `ws run` knows about.
+pub const programs = [_]Program{
+    .{
+        .name = "hello",
+        .description = "prints a message and exits with code 0",
+        .image = &printAndExit("Hello from 64-bit long mode!\n", 0),
+    },
+    .{
+        .name = "fail",
+        .description = "prints an error and exits with code 3",
+        .image = &printAndExit("Something went wrong in the guest.\n", 3),
+    },
+    .{
+        .name = "spin",
+        .description = "loops forever, so the time limit has to stop it",
+        .image = &spin,
+    },
+};
+
+pub fn find(name: []const u8) ?Program {
+    for (programs) |program| {
+        if (std.mem.eql(u8, program.name, name)) return program;
+    }
+    return null;
+}
 
 // ---------------------------------------------------------------------------
-// Tests. A tiny interpreter for exactly the 8 instructions above lets us
-// check the program, including every jump offset, without a hypervisor.
+// The programs, as machine code
+// ---------------------------------------------------------------------------
+
+/// Machine code that prints `text`, then exits with `exit_code`.
+///
+/// Assembly, with each instruction's offset from the start of the program:
+///
+///   +0x00  mov dx, 0x3F8            ; DX = serial port
+///   +0x04  lea rsi, [rip + text]    ; RSI = address of the first character
+///   +0x0B  next:
+///          lodsb                    ; AL = byte at [RSI], then RSI += 1
+///   +0x0C  test al, al              ; is it the 0 terminator?
+///   +0x0E  jz done                  ; yes: jump to `done`
+///   +0x10  out dx, al               ; write AL to the serial port -> VM exit
+///   +0x11  jmp next                 ; go round again
+///   +0x13  done:
+///          mov al, exit_code        ; AL = exit code
+///   +0x15  mov dx, 0x501            ; DX = exit port
+///   +0x19  out dx, al               ; report it -> VM exit, run ends
+///   +0x1A  hlt                      ; never reached under ws
+///   +0x1B  text: "...", 0
+///
+/// `lea rsi, [rip + text]` finds the text *relative to the current
+/// instruction*, so the program works wherever it's loaded.
+fn printAndExit(comptime text: []const u8, comptime exit_code: u8) [print_and_exit_len + text.len + 1]u8 {
+    const code = [print_and_exit_len]u8{
+        0x66, 0xBA, lo(serial_port), hi(serial_port), // mov dx, 0x3F8
+        0x48, 0x8D, 0x35, // lea rsi, [rip + ...
+        text_offset, 0x00, 0x00, 0x00, // ... text_offset] (a 32-bit offset)
+        0xAC, // lodsb
+        0x84, 0xC0, // test al, al
+        0x74, 0x03, // jz +3 (to done)
+        0xEE, // out dx, al
+        0xEB, 0xF8, // jmp -8 (to next)
+        0xB0, exit_code, // mov al, exit_code
+        0x66, 0xBA, lo(exit_port), hi(exit_port), // mov dx, 0x501
+        0xEE, // out dx, al
+        0xF4, // hlt
+    };
+    return code ++ text[0..text.len].* ++ [_]u8{0};
+}
+
+const print_and_exit_len = 0x1B;
+
+/// Distance from the end of the `lea` instruction (offset 0x0B) to the text.
+const text_offset: u8 = print_and_exit_len - 0x0B;
+
+/// `jmp $`: jump to itself forever. It never causes a VM exit, so only the
+/// watchdog can stop it.
+const spin = [_]u8{ 0xEB, 0xFE };
+
+fn lo(value: u16) u8 {
+    return @truncate(value);
+}
+
+fn hi(value: u16) u8 {
+    return @truncate(value >> 8);
+}
+
+// ---------------------------------------------------------------------------
+// Tests. A tiny interpreter for exactly the instructions above lets us check
+// every program, including every jump offset, without a hypervisor.
 // ---------------------------------------------------------------------------
 
 const Cpu = struct {
@@ -69,6 +122,8 @@ const Cpu = struct {
     dx: u16 = 0,
     zero_flag: bool = false,
 
+    const Result = struct { output: []const u8, exit_code: ?u8 };
+
     fn byte(self: *Cpu, offset: u64) u8 {
         return self.mem[self.rip + offset];
     }
@@ -78,8 +133,8 @@ const Cpu = struct {
         self.rip = @intCast(next + rel);
     }
 
-    /// Runs until `hlt`, collecting everything written to the serial port.
-    fn run(self: *Cpu, out: []u8) ![]u8 {
+    /// Runs until the program exits or halts, collecting its serial output.
+    fn run(self: *Cpu, out: []u8) !Result {
         var len: usize = 0;
         for (0..10_000) |_| {
             switch (self.byte(0)) {
@@ -110,14 +165,23 @@ const Cpu = struct {
                         self.rip += 2;
                     }
                 },
+                0xB0 => { // mov al, imm8
+                    self.al = self.byte(1);
+                    self.rip += 2;
+                },
                 0xEE => { // out dx, al
-                    if (self.dx != serial_port) return error.WrongPort;
-                    out[len] = self.al;
-                    len += 1;
+                    switch (self.dx) {
+                        serial_port => {
+                            out[len] = self.al;
+                            len += 1;
+                        },
+                        exit_port => return .{ .output = out[0..len], .exit_code = self.al },
+                        else => return error.WrongPort,
+                    }
                     self.rip += 1;
                 },
                 0xEB => self.jumpRelative(2, @bitCast(self.byte(1))), // jmp rel8
-                0xF4 => return out[0..len], // hlt
+                0xF4 => return .{ .output = out[0..len], .exit_code = null }, // hlt
                 else => return error.UnknownInstruction,
             }
         }
@@ -125,22 +189,47 @@ const Cpu = struct {
     }
 };
 
-test "guest program prints the message and halts" {
-    var mem: [0x9000]u8 = @splat(0);
-    const load_address = 0x8000; // the same address boot.zig uses
-    @memcpy(mem[load_address..][0..image.len], &image);
+fn runInInterpreter(program_name: []const u8, load_address: usize, out: []u8) !Cpu.Result {
+    const program = find(program_name).?;
+    const mem = try std.testing.allocator.alloc(u8, 0x9000);
+    defer std.testing.allocator.free(mem);
+    @memset(mem, 0);
+    @memcpy(mem[load_address..][0..program.image.len], program.image);
 
-    var cpu: Cpu = .{ .mem = &mem, .rip = load_address };
-    var out: [128]u8 = undefined;
-    try std.testing.expectEqualStrings(message, try cpu.run(&out));
+    var cpu: Cpu = .{ .mem = mem, .rip = load_address };
+    const result = try cpu.run(out);
+    // `out` outlives `mem`, so the result stays valid.
+    return result;
 }
 
-test "program is position independent" {
-    // Loaded somewhere else, it must still find its message.
-    var mem: [0x9000]u8 = @splat(0);
-    @memcpy(mem[0x100..][0..image.len], &image);
-
-    var cpu: Cpu = .{ .mem = &mem, .rip = 0x100 };
+test "hello prints its message and exits with code 0" {
     var out: [128]u8 = undefined;
-    try std.testing.expectEqualStrings(message, try cpu.run(&out));
+    const result = try runInInterpreter("hello", 0x8000, &out);
+    try std.testing.expectEqualStrings("Hello from 64-bit long mode!\n", result.output);
+    try std.testing.expectEqual(@as(?u8, 0), result.exit_code);
+}
+
+test "fail exits with code 3" {
+    var out: [128]u8 = undefined;
+    const result = try runInInterpreter("fail", 0x8000, &out);
+    try std.testing.expectEqualStrings("Something went wrong in the guest.\n", result.output);
+    try std.testing.expectEqual(@as(?u8, 3), result.exit_code);
+}
+
+test "spin never stops on its own" {
+    var out: [128]u8 = undefined;
+    try std.testing.expectError(error.NeverHalted, runInInterpreter("spin", 0x8000, &out));
+}
+
+test "programs are position independent" {
+    // Loaded somewhere else, hello must still find its text.
+    var out: [128]u8 = undefined;
+    const result = try runInInterpreter("hello", 0x100, &out);
+    try std.testing.expectEqualStrings("Hello from 64-bit long mode!\n", result.output);
+}
+
+test "program names are unique" {
+    for (programs, 0..) |a, i| {
+        for (programs[i + 1 ..]) |b| try std.testing.expect(!std.mem.eql(u8, a.name, b.name));
+    }
 }

@@ -234,6 +234,12 @@ pub const Api = struct {
         exit_context_size: u32,
     ) callconv(.winapi) HRESULT,
 
+    WHvCancelRunVirtualProcessor: *const fn (
+        partition: Partition,
+        vp_index: u32,
+        flags: u32,
+    ) callconv(.winapi) HRESULT,
+
     WHvGetVirtualProcessorRegisters: *const fn (
         partition: Partition,
         vp_index: u32,

@@ -126,42 +126,84 @@ pub const Vm = struct {
         return values[0].reg64;
     }
 
-    pub const Stats = struct {
-        exits: usize = 0,
-        bytes_from_guest: usize = 0,
+    pub const RunOptions = struct {
+        /// Bytes the guest writes here are printed (the serial console).
+        serial_port: u16,
+        ///A byte written here ends the run with that bytes as exit code.
+        exit_port: u16,
+        // Stop the guest if it runs longert than this.
+        timeout: std.Io.Duration,
+    };
+
+    /// How a run ended.
+    pub const Outcome = union(enum) {
+        exited: u8,
+        halted,
+        timed_out,
+    };
+
+    pub const RunResult = struct {
+        outcome: Outcome,
+        elapsed: std.Io.Duration,
+        exits: usize,
+        bytes_from_guest: usize,
     };
 
     /// Everything the guest writes to `serial_port`
     /// goes to `out`. Returns when the guest executes `hlt`.
-    pub fn run(self: *Vm, serial_port: u16, out: *std.Io.Writer) !Stats {
-        var stats: Stats = .{};
+    pub fn run(self: *Vm, io: std.Io, out: *std.Io.Writer, options: RunOptions) !RunResult {
+        var finished: std.Io.Event = .unset;
+        var watchdog = try io.concurrent(watch, .{ self, io, &finished, options.timeout });
+        defer {
+            finished.set(io);
+            watchdog.await(io);
+        }
+
+        const start = std.Io.Clock.Timestamp.now(io, .awake);
+        var result: RunResult = .{ .outcome = undefined, .elapsed = undefined, .exits = 0, .bytes_from_guest = 0 };
+        result.outcome = try self.runLoop(out, options, &result);
+        result.elapsed = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw;
+        return result;
+    }
+
+    fn watch(self: *Vm, io: std.Io, finished: *std.Io.Event, timeout: std.Io.Duration) void {
+        finished.waitTimeout(io, .{ .duration = .{ .raw = timeout, .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => _ = self.api.WHvCancelRunVirtualProcessor(self.partition, vp_index, 0),
+            error.Canceled => {},
+        };
+    }
+
+    fn runLoop(self: *Vm, out: *std.Io.Writer, options: RunOptions, result: *RunResult) !Outcome {
         while (true) {
             var exit: whp.RunVpExitContext = undefined;
-            // Runs guest code at full hardware speed until something needs us.
             try whp.check(self.api.WHvRunVirtualProcessor(
                 self.partition,
                 vp_index,
                 &exit,
                 @sizeOf(whp.RunVpExitContext),
             ), "WHvRunVirtualProcessor");
-            stats.exits += 1;
+            result.exits += 1;
 
             switch (exit.exit_reason) {
                 .x64_io_port_access => {
-                    const io = exit.details.io_port_access;
-                    if (io.isWrite() and io.port_number == serial_port) {
-                        try out.writeByte(@truncate(io.rax));
-                        try out.flush();
-                        stats.bytes_from_guest += 1;
+                    const port = exit.details.io_port_access;
+                    const byte: u8 = @truncate(port.rax);
+
+                    if (port.isWrite() and port.port_number == options.exit_port) {
+                        return .{ .exited = byte };
                     }
-                    // We "performed" the instruction for the guest, so skip
-                    // past it before resuming. Otherwise it would run again.
+                    if (port.isWrite() and port.port_number == options.serial_port) {
+                        try out.writeByte(byte);
+                        try out.flush();
+                        result.bytes_from_guest += 1;
+                    }
+
                     const next = exit.vp_context.rip + exit.vp_context.instructionLength();
                     try self.setRegister(.rip, next);
                 },
-                .x64_halt => return stats,
+                .x64_halt => return .halted,
+                .canceled => return .timed_out,
                 else => {
-                    // tagName returns null for codes this file doesn't name yet.
                     const name = std.enums.tagName(whp.ExitReason, exit.exit_reason) orelse "unknown";
                     std.debug.print(
                         "error: unexpected VM exit {s} (0x{x}) at RIP 0x{x}\n",
