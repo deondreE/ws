@@ -14,8 +14,8 @@
 
 const std = @import("std");
 
-pub const serial_port: u16 = 0x3F8;
-pub const exit_port: u16 = 0x501;
+pub const serial_port: u16 = @import("serial.zig").com1_base;
+pub const exit_port: u16 = @import("devices.zig").exit_port;
 
 pub const Program = struct {
     name: []const u8,

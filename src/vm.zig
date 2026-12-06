@@ -8,8 +8,9 @@
 //!   5. tear everything down
 
 const std = @import("std");
-const boot = @import("boot.zig");
 const whp = @import("whp.zig");
+const boot = @import("boot.zig");
+const Devices = @import("devices.zig").Devices;
 
 pub const Vm = struct {
     api: *const whp.Api,
@@ -18,33 +19,48 @@ pub const Vm = struct {
 
     const vp_index = 0;
 
-    /// Steps 1-3: an empty VMwith `memory_size` bytes of RAM and one CPU.
+    /// Steps 1-3: an empty VM with `memory_size` bytes of RAM and one CPU.
     pub fn create(api: *const whp.Api, memory_size: usize) !Vm {
-        // Partition
+        // 1. Partition. Properties must be set before WHvSetupPartition.
         var partition: whp.Partition = undefined;
         try whp.check(api.WHvCreatePartition(&partition), "WHvCreatePartition");
         errdefer _ = api.WHvDeletePartition(partition);
 
         const cpu_count: u32 = 1;
-        try whp.check(api.WHvSetPartitionProperty(partition, .processor_count, &cpu_count, @sizeOf(u32)), "WHvSetPartitionProperty(processor_count)");
+        try whp.check(api.WHvSetPartitionProperty(
+            partition,
+            .processor_count,
+            &cpu_count,
+            @sizeOf(u32),
+        ), "WHvSetPartitionProperty(processor_count)");
         try whp.check(api.WHvSetupPartition(partition), "WHvSetupPartition");
 
+        // 2. Memory. VirtualAlloc returns zeroed, page-aligned memory, which
+        //    WHvMapGpaRange requires. The guest sees it at address 0.
         const raw = whp.kernel32.VirtualAlloc(
             null,
             memory_size,
-            whp.kernel32.MEM_COUNT | whp.kernel32.MEM_RESERVE,
+            whp.kernel32.MEM_COMMIT | whp.kernel32.MEM_RESERVE,
             whp.kernel32.PAGE_READWRITE,
         ) orelse return error.OutOfMemory;
         errdefer _ = whp.kernel32.VirtualFree(raw, 0, whp.kernel32.MEM_RELEASE);
 
-        try whp.check(api.WHvMapGpaRange(partition, raw, 0, memory_size, whp.MapGpaFlags.read | whp.MapGpaFlags.write | whp.MapGpaFlags.execute), "WHvMapGpaRange");
+        try whp.check(api.WHvMapGpaRange(
+            partition,
+            raw,
+            0,
+            memory_size,
+            whp.MapGpaFlags.read | whp.MapGpaFlags.write | whp.MapGpaFlags.execute,
+        ), "WHvMapGpaRange");
 
+        // 3. One virtual CPU.
         try whp.check(api.WHvCreateVirtualProcessor(partition, vp_index, 0), "WHvCreateVirtualProcessor");
 
         const bytes: [*]u8 = @ptrCast(raw);
         return .{ .api = api, .partition = partition, .memory = bytes[0..memory_size] };
     }
 
+    /// Step 5.
     pub fn destroy(self: *Vm) void {
         _ = self.api.WHvDeleteVirtualProcessor(self.partition, vp_index);
         _ = self.api.WHvDeletePartition(self.partition);
@@ -57,33 +73,10 @@ pub const Vm = struct {
         @memcpy(self.memory[guest_address..][0..bytes.len], bytes);
     }
 
-    /// Points the CPU at `entry` in 16-bit real mode, with all segments at 0.
-    pub fn setEntryPoint(self: *Vm, entry: u16) !void {
-        // A fresh CPU starts like a pC at power-on: CS points at the BIOS
-        // near the top of 4 GiB. We read the segment registers, keep their
-        // attribute bits, and move them to address 0.
-        const segments = [_]whp.Register{ .cs, .ds, .es, .ss };
-        var values: [segments.len]whp.RegisterValue = undefined;
-        try whp.check(self.api.WHvGetVirtualProcessorRegisters(self.partition, vp_index, &segments, segments.len, &values), "WHvGetVirtualProcessorRegisters");
-        for (&values) |*value| {
-            value.segment.base = 0;
-            value.segment.selector = 0;
-        }
-
-        try whp.check(self.api.WHvSetVirtualProcessorRegisters(
-            self.partition,
-            vp_index,
-            &segments,
-            segments.len,
-            &values,
-        ), "WHvSetVirtualProcessorRegisters");
-
-        try self.setRegister(.rip, entry);
-        try self.setRegister(.rflags, 0x2); // bit 1 always set on x86
-        try self.setRegister(.rsp, 0xFFF0);
-    }
-
+    /// Sets many registers in one hypervisor call, such as the full list
+    /// boot.longModeRegisters() returns.
     pub fn setRegisters(self: *Vm, settings: []const boot.RegisterSetting) !void {
+        // WHP wants two parallel arrays: names and values.
         const max = 32;
         std.debug.assert(settings.len <= max);
         var names: [max]whp.Register = undefined;
@@ -102,15 +95,7 @@ pub const Vm = struct {
     }
 
     pub fn setRegister(self: *Vm, name: whp.Register, value: u64) !void {
-        const names = [_]whp.Register{name};
-        const values = [_]whp.RegisterValue{.{ .reg64 = value }};
-        try whp.check(self.api.WHvSetVirtualProcessorRegisters(
-            self.partition,
-            vp_index,
-            &names,
-            1,
-            &values,
-        ), "WHvSetVirtualProcessorRegisters");
+        try self.setRegisters(&.{.{ .name = name, .value = .{ .reg64 = value } }});
     }
 
     pub fn getRegister(self: *Vm, name: whp.Register) !u64 {
@@ -126,19 +111,26 @@ pub const Vm = struct {
         return values[0].reg64;
     }
 
-    pub const RunOptions = struct {
-        /// Bytes the guest writes here are printed (the serial console).
-        serial_port: u16,
-        ///A byte written here ends the run with that bytes as exit code.
-        exit_port: u16,
-        // Stop the guest if it runs longert than this.
-        timeout: std.Io.Duration,
-    };
+    // -----------------------------------------------------------------------
+    // Step 4: running the guest
+    // -----------------------------------------------------------------------
 
     /// How a run ended.
     pub const Outcome = union(enum) {
+        /// The guest wrote its exit code to the exit port.
         exited: u8,
+        /// The guest executed `hlt` with interrupts off: it stopped for good.
         halted,
+        /// The guest executed `hlt` with interrupts on: it's waiting for an
+        /// interrupt (a timer tick, a key press...). ws can't deliver
+        /// interrupts yet, so it would wait forever. Linux does this when it
+        /// has nothing to do.
+        idle,
+        /// The CPU hit an error it couldn't handle (a "triple fault") and
+        /// reset. Linux does this on purpose to reboot after a panic, with
+        /// the `reboot=t panic=-1` options.
+        reset,
+        /// The watchdog stopped the guest after the time limit.
         timed_out,
     };
 
@@ -147,35 +139,56 @@ pub const Vm = struct {
         elapsed: std.Io.Duration,
         exits: usize,
         bytes_from_guest: usize,
+        /// Where the guest was when the run ended.
+        last_rip: u64,
     };
 
-    /// Everything the guest writes to `serial_port`
-    /// goes to `out`. Returns when the guest executes `hlt`.
-    pub fn run(self: *Vm, io: std.Io, out: *std.Io.Writer, options: RunOptions) !RunResult {
+    /// Runs the guest until it exits, stops or times out. Port I/O goes to
+    /// `devices`; console output goes to `out`.
+    pub fn run(
+        self: *Vm,
+        io: std.Io,
+        out: *std.Io.Writer,
+        devices: *Devices,
+        timeout: std.Io.Duration,
+    ) !RunResult {
+        // The watchdog runs concurrently with this function. Setting
+        // `finished` tells it the guest ended on time; if the timeout
+        // passes first, it cancels the virtual CPU instead.
         var finished: std.Io.Event = .unset;
-        var watchdog = try io.concurrent(watch, .{ self, io, &finished, options.timeout });
+        var watchdog = try io.concurrent(watch, .{ self, io, &finished, timeout });
         defer {
             finished.set(io);
             watchdog.await(io);
         }
 
         const start = std.Io.Clock.Timestamp.now(io, .awake);
-        var result: RunResult = .{ .outcome = undefined, .elapsed = undefined, .exits = 0, .bytes_from_guest = 0 };
-        result.outcome = try self.runLoop(out, options, &result);
+        var result: RunResult = .{
+            .outcome = undefined,
+            .elapsed = undefined,
+            .exits = 0,
+            .bytes_from_guest = 0,
+            .last_rip = 0,
+        };
+        result.outcome = try self.runLoop(out, devices, &result);
         result.elapsed = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw;
         return result;
     }
 
+    /// The watchdog. Sleeps until the guest finishes or the timeout passes.
     fn watch(self: *Vm, io: std.Io, finished: *std.Io.Event, timeout: std.Io.Duration) void {
         finished.waitTimeout(io, .{ .duration = .{ .raw = timeout, .clock = .awake } }) catch |err| switch (err) {
+            // Time's up: make WHvRunVirtualProcessor return `canceled`.
             error.Timeout => _ = self.api.WHvCancelRunVirtualProcessor(self.partition, vp_index, 0),
             error.Canceled => {},
         };
     }
 
-    fn runLoop(self: *Vm, out: *std.Io.Writer, options: RunOptions, result: *RunResult) !Outcome {
+    /// The exit-handling loop at the heart of every VMM.
+    fn runLoop(self: *Vm, out: *std.Io.Writer, devices: *Devices, result: *RunResult) !Outcome {
         while (true) {
             var exit: whp.RunVpExitContext = undefined;
+            // Runs guest code at full hardware speed until something needs us.
             try whp.check(self.api.WHvRunVirtualProcessor(
                 self.partition,
                 vp_index,
@@ -183,35 +196,85 @@ pub const Vm = struct {
                 @sizeOf(whp.RunVpExitContext),
             ), "WHvRunVirtualProcessor");
             result.exits += 1;
+            result.last_rip = exit.vp_context.rip;
 
             switch (exit.exit_reason) {
                 .x64_io_port_access => {
-                    const port = exit.details.io_port_access;
-                    const byte: u8 = @truncate(port.rax);
-
-                    if (port.isWrite() and port.port_number == options.exit_port) {
-                        return .{ .exited = byte };
-                    }
-                    if (port.isWrite() and port.port_number == options.serial_port) {
-                        try out.writeByte(byte);
-                        try out.flush();
-                        result.bytes_from_guest += 1;
-                    }
-
-                    const next = exit.vp_context.rip + exit.vp_context.instructionLength();
-                    try self.setRegister(.rip, next);
+                    if (try self.handlePortAccess(exit, out, devices, result)) |outcome| return outcome;
                 },
-                .x64_halt => return .halted,
+                .x64_halt => {
+                    const interrupts_on = exit.vp_context.rflags & boot.rflags.interrupts_enabled != 0;
+                    return if (interrupts_on) .idle else .halted;
+                },
+                .unrecoverable_exception => return .reset,
                 .canceled => return .timed_out,
+                .memory_access => {
+                    const access = exit.details.memory_access;
+                    std.debug.print(
+                        "\nerror: guest touched memory that doesn't exist: address 0x{x} (RIP 0x{x})\n",
+                        .{ access.gpa, exit.vp_context.rip },
+                    );
+                    return error.UnexpectedExit;
+                },
                 else => {
+                    // tagName returns null for codes this file doesn't name yet.
                     const name = std.enums.tagName(whp.ExitReason, exit.exit_reason) orelse "unknown";
                     std.debug.print(
-                        "error: unexpected VM exit {s} (0x{x}) at RIP 0x{x}\n",
+                        "\nerror: unexpected VM exit {s} (0x{x}) at RIP 0x{x}\n",
                         .{ name, @backingInt(exit.exit_reason), exit.vp_context.rip },
                     );
                     return error.UnexpectedExit;
                 },
             }
         }
+    }
+
+    /// Handles one `in` or `out` instruction. Returns an outcome if it ends
+    /// the run (the exit port), null to keep going.
+    fn handlePortAccess(
+        self: *Vm,
+        exit: whp.RunVpExitContext,
+        out: *std.Io.Writer,
+        devices: *Devices,
+        result: *RunResult,
+    ) !?Outcome {
+        const access = exit.details.io_port_access;
+        const size: u8 = access.accessSize(); // 1, 2 or 4 bytes
+        if (access.isStringOp()) {
+            std.debug.print("\nerror: string I/O (ins/outs) on port 0x{x} isn't supported yet\n", .{access.port_number});
+            return error.UnexpectedExit;
+        }
+
+        // The instruction after this one: we perform `in`/`out` on the
+        // guest's behalf, so it must not run again.
+        const next_rip = exit.vp_context.rip + exit.vp_context.instructionLength();
+
+        if (access.isWrite()) {
+            const value: u32 = @truncate(access.rax);
+            switch (devices.write(access.port_number, size, value)) {
+                .nothing => {},
+                .print => |char| {
+                    try out.writeByte(char);
+                    if (char == '\n') try out.flush();
+                    result.bytes_from_guest += 1;
+                },
+                .exit => |code| return .{ .exited = code },
+            }
+            try self.setRegister(.rip, next_rip);
+        } else {
+            // `in` puts the value in AL, AX or EAX. Writing EAX clears the
+            // upper half of RAX, like the real instruction does.
+            const value = devices.read(access.port_number, size);
+            const rax: u64 = switch (size) {
+                1 => (access.rax & ~@as(u64, 0xFF)) | (value & 0xFF),
+                2 => (access.rax & ~@as(u64, 0xFFFF)) | (value & 0xFFFF),
+                else => value,
+            };
+            try self.setRegisters(&.{
+                .{ .name = .rax, .value = .{ .reg64 = rax } },
+                .{ .name = .rip, .value = .{ .reg64 = next_rip } },
+            });
+        }
+        return null;
     }
 };

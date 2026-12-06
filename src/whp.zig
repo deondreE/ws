@@ -111,7 +111,7 @@ pub const ExitReason = enum(u32) {
     none = 0x0000_0000,
     memory_access = 0x0000_0001,
     x64_io_port_access = 0x0000_0002,
-    unreachable_exception = 0x0000_0004,
+    unrecoverable_exception = 0x0000_0004,
     invalid_vp_register_value = 0x0000_0005,
     x64_interrupt_window = 0x0000_0006,
     x64_halt = 0x000_0008,
@@ -160,6 +160,10 @@ pub const IoPortAccessContext = extern struct {
 
     pub fn accessSize(self: IoPortAccessContext) u3 {
         return @truncate(self.access_info >> 1);
+    }
+
+    pub fn isStringOp(self: IoPortAccessContext) bool {
+        return self.access_info & (1 << 4) != 0;
     }
 };
 
@@ -288,7 +292,7 @@ pub fn check(hr: HRESULT, comptime what: []const u8) error{WhpCallFailed}!void {
 
 pub const kernel32 = struct {
     pub const LOAD_LIBRARY_SEARCH: u32 = 0x0000_0800;
-    pub const MEM_COUNT: u32 = 0x0000_1000;
+    pub const MEM_COMMIT: u32 = 0x0000_1000;
     pub const MEM_RESERVE: u32 = 0x0000_2000;
     pub const MEM_RELEASE: u32 = 0x0000_8000;
     pub const PAGE_READWRITE: u32 = 0x04;
