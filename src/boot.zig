@@ -56,10 +56,6 @@ pub const layout = struct {
 
 const page_size = 4096;
 
-// ---------------------------------------------------------------------------
-// 1. Segments and the GDT
-// ---------------------------------------------------------------------------
-
 /// One segment, described once. Both forms the CPU needs are derived from
 /// this: the 8-byte GDT entry in memory, and the register value the
 /// hypervisor loads into the CPU.
@@ -156,10 +152,6 @@ fn writeGdt(memory: []u8) void {
         writeU64(memory, layout.gdt + index * 8, entry);
     }
 }
-
-// ---------------------------------------------------------------------------
-// 2. Page tables
-// ---------------------------------------------------------------------------
 
 /// Bits in a page-table entry. The rest of an entry is the physical address
 /// of the next table (or of the memory itself, for a huge page).

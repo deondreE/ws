@@ -52,61 +52,61 @@ const status_a_value: u8 = 0x26;
 /// Status D: the battery is fine, so the time is valid.
 const status_d_valid: u8 = 1 << 7;
 
-pub const Rtc = struct {
-    /// Which register port 0x71 reads and writes.
-    selected: u8 = 0,
-    /// 24-hour clock, values in BCD: the PC default.
-    status_b: u8 = status_b_24_hour,
-    /// 114 bytes of general-purpose CMOS memory, for anything else.
-    ram: [128]u8 = @splat(0),
+const Rtc = @This();
 
-    pub fn owns(port: u16) bool {
-        return port == index_port or port == data_port;
+/// Which register port 0x71 reads and writes.
+selected: u8 = 0,
+/// 24-hour clock, values in BCD: the PC default.
+status_b: u8 = status_b_24_hour,
+/// 114 bytes of general-purpose CMOS memory, for anything else.
+ram: [128]u8 = @splat(0),
+
+pub fn owns(port: u16) bool {
+    return port == index_port or port == data_port;
+}
+
+pub fn write(self: *Rtc, port: u16, value: u8) void {
+    if (port == index_port) {
+        self.selected = value & 0x7F; // bit 7 is the NMI mask
+        return;
     }
-
-    pub fn write(self: *Rtc, port: u16, value: u8) void {
-        if (port == index_port) {
-            self.selected = value & 0x7F; // bit 7 is the NMI mask
-            return;
-        }
-        switch (self.selected) {
-            // Linux may switch between BCD and binary, or 12/24 hours.
-            reg.status_b => self.status_b = value,
-            // Setting the clock isn't supported: the host owns the time.
-            reg.seconds...reg.status_a, reg.status_c, reg.status_d, reg.century => {},
-            else => self.ram[self.selected] = value,
-        }
+    switch (self.selected) {
+        // Linux may switch between BCD and binary, or 12/24 hours.
+        reg.status_b => self.status_b = value,
+        // Setting the clock isn't supported: the host owns the time.
+        reg.seconds...reg.status_a, reg.status_c, reg.status_d, reg.century => {},
+        else => self.ram[self.selected] = value,
     }
+}
 
-    /// Reads the selected register. `unix_seconds` is the current time.
-    pub fn read(self: *const Rtc, port: u16, unix_seconds: i64) u8 {
-        if (port == index_port) return self.selected;
+/// Reads the selected register. `unix_seconds` is the current time.
+pub fn read(self: *const Rtc, port: u16, unix_seconds: i64) u8 {
+    if (port == index_port) return self.selected;
 
-        const time = DateTime.fromUnix(unix_seconds);
-        return switch (self.selected) {
-            reg.seconds => self.encode(time.second),
-            reg.minutes => self.encode(time.minute),
-            reg.hours => self.encode(time.hour),
-            reg.day_of_week => self.encode(time.day_of_week),
-            reg.day_of_month => self.encode(time.day),
-            reg.month => self.encode(time.month),
-            reg.year => self.encode(@intCast(time.year % 100)),
-            reg.century => self.encode(@intCast(time.year / 100)),
-            reg.status_a => status_a_value,
-            reg.status_b => self.status_b,
-            reg.status_c => 0,
-            reg.status_d => status_d_valid,
-            else => self.ram[self.selected],
-        };
-    }
+    const time = DateTime.fromUnix(unix_seconds);
+    return switch (self.selected) {
+        reg.seconds => self.encode(time.second),
+        reg.minutes => self.encode(time.minute),
+        reg.hours => self.encode(time.hour),
+        reg.day_of_week => self.encode(time.day_of_week),
+        reg.day_of_month => self.encode(time.day),
+        reg.month => self.encode(time.month),
+        reg.year => self.encode(@intCast(time.year % 100)),
+        reg.century => self.encode(@intCast(time.year / 100)),
+        reg.status_a => status_a_value,
+        reg.status_b => self.status_b,
+        reg.status_c => 0,
+        reg.status_d => status_d_valid,
+        else => self.ram[self.selected],
+    };
+}
 
-    /// The chip stores numbers either in binary or as BCD, where each
-    /// decimal digit gets 4 bits: 59 is stored as 0x59.
-    fn encode(self: *const Rtc, value: u8) u8 {
-        if (self.status_b & status_b_binary != 0) return value;
-        return toBcd(value);
-    }
-};
+/// The chip stores numbers either in binary or as BCD, where each
+/// decimal digit gets 4 bits: 59 is stored as 0x59.
+fn encode(self: *const Rtc, value: u8) u8 {
+    if (self.status_b & status_b_binary != 0) return value;
+    return toBcd(value);
+}
 
 pub fn toBcd(value: u8) u8 {
     return (value / 10) << 4 | (value % 10);

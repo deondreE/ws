@@ -17,8 +17,8 @@
 
 const std = @import("std");
 const serial = @import("serial.zig");
-const Pit = @import("pit.zig").Pit;
-const Rtc = @import("rtc.zig").Rtc;
+const Pit = @import("pit.zig");
+const Rtc = @import("Rtc.zig");
 
 pub const exit_port: u16 = 0x501;
 

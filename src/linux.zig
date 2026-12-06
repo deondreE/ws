@@ -210,10 +210,6 @@ fn write(comptime T: type, bytes: []u8, offset: usize, value: T) void {
     std.mem.writeInt(T, bytes[offset..][0..@sizeOf(T)], value, .little);
 }
 
-// ---------------------------------------------------------------------------
-// Tests, using a fake kernel file with just a setup header.
-// ---------------------------------------------------------------------------
-
 fn fakeKernel(allocator: std.mem.Allocator) ![]u8 {
     const file = try allocator.alloc(u8, 8 * 512);
     @memset(file, 0);

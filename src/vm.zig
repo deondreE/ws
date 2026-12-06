@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const whp = @import("whp.zig");
+const kernel32 = @import("kernel32.zig");
 const boot = @import("boot.zig");
 const Devices = @import("devices.zig").Devices;
 
@@ -60,13 +61,13 @@ pub const Vm = struct {
 
         // 2. Memory. VirtualAlloc returns zeroed, page-aligned memory, which
         //    WHvMapGpaRange requires. The guest sees it at address 0.
-        const raw = whp.kernel32.VirtualAlloc(
+        const raw = kernel32.VirtualAlloc(
             null,
             memory_size,
-            whp.kernel32.MEM_COMMIT | whp.kernel32.MEM_RESERVE,
-            whp.kernel32.PAGE_READWRITE,
+            kernel32.MEM_COMMIT | kernel32.MEM_RESERVE,
+            kernel32.PAGE_READWRITE,
         ) orelse return error.OutOfMemory;
-        errdefer _ = whp.kernel32.VirtualFree(raw, 0, whp.kernel32.MEM_RELEASE);
+        errdefer _ = kernel32.VirtualFree(raw, 0, kernel32.MEM_RELEASE);
 
         try whp.check(api.WHvMapGpaRange(
             partition,
@@ -92,7 +93,7 @@ pub const Vm = struct {
     pub fn destroy(self: *Vm) void {
         _ = self.api.WHvDeleteVirtualProcessor(self.partition, vp_index);
         _ = self.api.WHvDeletePartition(self.partition);
-        _ = whp.kernel32.VirtualFree(self.memory.ptr, 0, whp.kernel32.MEM_RELEASE);
+        _ = kernel32.VirtualFree(self.memory.ptr, 0, kernel32.MEM_RELEASE);
         self.* = undefined;
     }
 

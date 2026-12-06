@@ -11,10 +11,7 @@
 //! C_ASSERTs, so a typo here becomes a build error instead of a crash.
 
 const std = @import("std");
-
-// ---------------------------------------------------------------------------
-// Basic types
-// ---------------------------------------------------------------------------
+const kernel32 = @import("kernel32.zig");
 
 /// Windows error code. Negative means failure.
 pub const HRESULT = i32;
@@ -26,6 +23,8 @@ pub const CapabilityCode = enum(u32) {
     hypervisor_present = 0x0000_0000,
     /// A 64-bit set of feature flags; see `Features`.
     features = 0x0000_0001,
+    /// How fast the guest's timestamp counter (TSC) ticks, in Hz.
+    processor_clock_frequency = 0x0000_1004,
     _,
 };
 
@@ -83,6 +82,10 @@ pub const Register = enum(u32) {
     cr4 = 0x1F,
     // Extended Feature Enable Register: holds the "long mode" switch
     efer = 0x2001,
+    pending_interruption = 0x8000_0000,
+    pending_event = 0x8000_0002,
+    /// Ask for an `x64_interrupt_window` exit when the CPU can take one.
+    deliverability_notifications = 0x8000_0004,
     _,
 };
 
@@ -123,6 +126,32 @@ pub const TableRegister = extern struct {
     base: u64,
 };
 
+/// A 128-bit register value with `value` in the low half and zeros above,
+/// for registers whose upper half is reserved.
+pub fn low64(value: u64) RegisterValue {
+    var result: RegisterValue = .{ .reg128 = @splat(0) };
+    result.reg64 = value;
+    return result;
+}
+
+/// A value for the `pending_event` register: deliver interrupt `vector`
+/// as if the classic interrupt controller (8259 PIC) had signalled it
+/// ("ExtInt"), the way PC interrupts reach the CPU in virtual-wire mode.
+pub fn extIntEvent(vector: u8) RegisterValue {
+    const event_pending: u64 = 1;
+    const type_ext_int: u64 = 5; // WHvX64PendingEventExtInt
+    return low64(event_pending | (type_ext_int << 1) | (@as(u64, vector) << 8));
+}
+
+pub fn pendingInterruption(vector: u8) RegisterValue {
+    const pending: u64 = 1;
+    return low64(pending | (@as(u64, vector)) << 16);
+}
+
+pub fn interruptNotification() RegisterValue {
+    return low64(1 << 1);
+}
+
 /// One register value. Always 16 bytes and 16-byte aligned.
 pub const RegisterValue = extern union {
     reg128: [16]u8 align(16),
@@ -134,10 +163,7 @@ pub const RegisterValue = extern union {
     table: TableRegister,
 };
 
-// ---------------------------------------------------------------------------
-// VM exits: why WHvRunVirtualProcessor returned
-// ---------------------------------------------------------------------------
-
+/// VM exits: why WHvRunVirtualProcessor returned
 pub const ExitReason = enum(u32) {
     none = 0x0000_0000,
     memory_access = 0x0000_0001,
@@ -170,6 +196,10 @@ pub const VpExitContext = extern struct {
 
     pub fn instructionLength(self: VpExitContext) u4 {
         return @truncate(self.instruction_length_and_cr8);
+    }
+
+    pub fn interruptPending(self: VpExitContext) bool {
+        return self.execution_state & (1 << 6) != 0;
     }
 };
 
@@ -222,10 +252,6 @@ pub const RunVpExitContext = extern struct {
         raw: [22]u64,
     },
 };
-
-// ---------------------------------------------------------------------------
-// The functions we use from WinHvPlatform.dll
-// ---------------------------------------------------------------------------
 
 /// Each field name is the exact name the DLL exports. `load` walks these
 /// fields at compile time and looks each one up, so adding a WHP function
@@ -319,6 +345,12 @@ pub fn load() LoadError!Api {
     return api;
 }
 
+pub fn processorClockFrequency(api: *const Api) error{WhpCallFailed}!u64 {
+    var hz: u64 = 0;
+    try check(api.WHvGetCapability(.processor_clock_frequency, &hz, @sizeOf(u64), null), "WHvGetCapability");
+    return hz;
+}
+
 /// Turns a failed HRESULT into a Zig error, printing which call failed.
 /// Asks the hypervisor which optional features it has.
 pub fn features(api: *const Api) error{WhpCallFailed}!Features {
@@ -333,46 +365,6 @@ pub fn check(hr: HRESULT, comptime what: []const u8) error{WhpCallFailed}!void {
     std.debug.print("error: {s} failed with HRESULT 0x{x:0>8}\n", .{ what, code });
     return error.WhpCallFailed;
 }
-
-// ---------------------------------------------------------------------------
-// The few kernel32 functions we need. Declared by hand: no C headers, no libc.
-// ---------------------------------------------------------------------------
-
-pub const kernel32 = struct {
-    pub const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
-    pub const MEM_COMMIT: u32 = 0x0000_1000;
-    pub const MEM_RESERVE: u32 = 0x0000_2000;
-    pub const MEM_RELEASE: u32 = 0x0000_8000;
-    pub const PAGE_READWRITE: u32 = 0x04;
-
-    pub extern "kernel32" fn LoadLibraryExW(
-        name: [*:0]const u16,
-        reserved: ?*anyopaque,
-        flags: u32,
-    ) callconv(.winapi) ?*anyopaque;
-
-    pub extern "kernel32" fn GetProcAddress(
-        module: *anyopaque,
-        name: [*:0]const u8,
-    ) callconv(.winapi) ?*const anyopaque;
-
-    pub extern "kernel32" fn VirtualAlloc(
-        address: ?*anyopaque,
-        size: usize,
-        allocation_type: u32,
-        protect: u32,
-    ) callconv(.winapi) ?*anyopaque;
-
-    pub extern "kernel32" fn VirtualFree(
-        address: *anyopaque,
-        size: usize,
-        free_type: u32,
-    ) callconv(.winapi) c_int;
-};
-
-// ---------------------------------------------------------------------------
-// Layout checks, copied from the C_ASSERTs in winhvplatformdefs.h
-// ---------------------------------------------------------------------------
 
 comptime {
     std.debug.assert(@sizeOf(SegmentRegister) == 16);
