@@ -61,10 +61,14 @@ pub const default_cmdline =
     "console=ttyS0 " ++ // the kernel log goes to COM1
     "earlyprintk=serial,ttyS0,115200 " ++ // ...including the earliest messages
     "nokaslr " ++ // load at a predictable address
-    "noapic nolapic " ++ // no interrupt controllers yet
-    "lpj=5000000 " ++ // skip delay-loop calibration (needs a timer)
+    "noapic " ++ // no I/O APIC (the board-level interrupt router) yet
+    "lpj=5000000 " ++ // skip delay-loop calibration
     "tsc=reliable " ++ // trust the CPU's timestamp counter
     "panic=-1 reboot=t"; // on panic, reset the CPU at once so ws can report it
+
+/// Added when the hypervisor can't imitate the local APIC, so Linux
+/// doesn't go looking for one.
+pub const no_local_apic_option = "nolapic";
 
 pub const ParseError = error{
     FileTooSmall,

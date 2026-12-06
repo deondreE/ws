@@ -56,6 +56,10 @@ pub const layout = struct {
 
 const page_size = 4096;
 
+// ---------------------------------------------------------------------------
+// 1. Segments and the GDT
+// ---------------------------------------------------------------------------
+
 /// One segment, described once. Both forms the CPU needs are derived from
 /// this: the 8-byte GDT entry in memory, and the register value the
 /// hypervisor loads into the CPU.
@@ -101,7 +105,7 @@ pub const code_segment: Segment = .{
     .attributes = .{
         .segment_type = 0xB, // execute + read, accessed
         .non_system = true,
-        .privilege_lvel = 0,
+        .privilege_level = 0,
         .present = true,
         .long = true, // the bit that makes this a 64-bit code segment
         .default_32bit = false,
@@ -115,7 +119,7 @@ pub const data_segment: Segment = .{
     .attributes = .{
         .segment_type = 0x3, // read + write, accessed
         .non_system = true,
-        .privilege_lvel = 0,
+        .privilege_level = 0,
         .present = true,
         .long = false,
         .default_32bit = true,
@@ -134,7 +138,7 @@ const task_register: whp.RegisterValue = .{
         .attributes = .{
             .segment_type = 0xB, // 64-bit TSS, busy
             .non_system = false, // a system segment, not code or data
-            .privilege_lvel = 0,
+            .privilege_level = 0,
             .present = true,
             .long = false,
             .default_32bit = false,
@@ -152,6 +156,10 @@ fn writeGdt(memory: []u8) void {
         writeU64(memory, layout.gdt + index * 8, entry);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 2. Page tables
+// ---------------------------------------------------------------------------
 
 /// Bits in a page-table entry. The rest of an entry is the physical address
 /// of the next table (or of the memory itself, for a huge page).

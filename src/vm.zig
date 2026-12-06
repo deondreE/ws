@@ -16,11 +16,25 @@ pub const Vm = struct {
     api: *const whp.Api,
     partition: whp.Partition,
     memory: []u8,
+    /// The hypervisor imitates the CPU's interrupt controller (local APIC),
+    /// including its timer. See `CreateOptions.local_apic`.
+    local_apic: bool,
 
     const vp_index = 0;
 
-    /// Steps 1-3: an empty VM with `memory_size` bytes of RAM and one CPU.
-    pub fn create(api: *const whp.Api, memory_size: usize) !Vm {
+    pub const CreateOptions = struct {
+        memory_size: usize,
+        /// Have the hypervisor imitate the local APIC: the per-CPU interrupt
+        /// controller with a built-in timer. The guest then gets timer
+        /// interrupts without any work from us, and the hypervisor puts an
+        /// idle CPU (`hlt`) to sleep until the next one. Linux needs this to
+        /// keep time; the small built-in programs don't.
+        local_apic: bool = false,
+    };
+
+    /// Steps 1-3: an empty VM with RAM and one CPU.
+    pub fn create(api: *const whp.Api, options: CreateOptions) !Vm {
+        const memory_size = options.memory_size;
         // 1. Partition. Properties must be set before WHvSetupPartition.
         var partition: whp.Partition = undefined;
         try whp.check(api.WHvCreatePartition(&partition), "WHvCreatePartition");
@@ -33,6 +47,15 @@ pub const Vm = struct {
             &cpu_count,
             @sizeOf(u32),
         ), "WHvSetPartitionProperty(processor_count)");
+        if (options.local_apic) {
+            const mode: whp.LocalApicMode = .xapic;
+            try whp.check(api.WHvSetPartitionProperty(
+                partition,
+                .local_apic_emulation_mode,
+                &mode,
+                @sizeOf(whp.LocalApicMode),
+            ), "WHvSetPartitionProperty(local_apic_emulation_mode)");
+        }
         try whp.check(api.WHvSetupPartition(partition), "WHvSetupPartition");
 
         // 2. Memory. VirtualAlloc returns zeroed, page-aligned memory, which
@@ -57,7 +80,12 @@ pub const Vm = struct {
         try whp.check(api.WHvCreateVirtualProcessor(partition, vp_index, 0), "WHvCreateVirtualProcessor");
 
         const bytes: [*]u8 = @ptrCast(raw);
-        return .{ .api = api, .partition = partition, .memory = bytes[0..memory_size] };
+        return .{
+            .api = api,
+            .partition = partition,
+            .memory = bytes[0..memory_size],
+            .local_apic = options.local_apic,
+        };
     }
 
     /// Step 5.
@@ -121,10 +149,9 @@ pub const Vm = struct {
         exited: u8,
         /// The guest executed `hlt` with interrupts off: it stopped for good.
         halted,
-        /// The guest executed `hlt` with interrupts on: it's waiting for an
-        /// interrupt (a timer tick, a key press...). ws can't deliver
-        /// interrupts yet, so it would wait forever. Linux does this when it
-        /// has nothing to do.
+        /// The guest executed `hlt` with interrupts on, waiting for an
+        /// interrupt (a timer tick, a key press...), and nothing can deliver
+        /// one because the local APIC is off. It would wait forever.
         idle,
         /// The CPU hit an error it couldn't handle (a "triple fault") and
         /// reset. Linux does this on purpose to reboot after a panic, with
@@ -170,7 +197,7 @@ pub const Vm = struct {
             .bytes_from_guest = 0,
             .last_rip = 0,
         };
-        result.outcome = try self.runLoop(out, devices, &result);
+        result.outcome = try self.runLoop(io, start, out, devices, &result);
         result.elapsed = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw;
         return result;
     }
@@ -185,7 +212,14 @@ pub const Vm = struct {
     }
 
     /// The exit-handling loop at the heart of every VMM.
-    fn runLoop(self: *Vm, out: *std.Io.Writer, devices: *Devices, result: *RunResult) !Outcome {
+    fn runLoop(
+        self: *Vm,
+        io: std.Io,
+        start: std.Io.Clock.Timestamp,
+        out: *std.Io.Writer,
+        devices: *Devices,
+        result: *RunResult,
+    ) !Outcome {
         while (true) {
             var exit: whp.RunVpExitContext = undefined;
             // Runs guest code at full hardware speed until something needs us.
@@ -200,12 +234,22 @@ pub const Vm = struct {
 
             switch (exit.exit_reason) {
                 .x64_io_port_access => {
-                    if (try self.handlePortAccess(exit, out, devices, result)) |outcome| return outcome;
+                    // Timer and clock chips need to know what time it is.
+                    const elapsed = start.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw;
+                    const now_ns: u64 = @intCast(@max(elapsed.toNanoseconds(), 0));
+                    if (try self.handlePortAccess(exit, out, devices, now_ns, result)) |outcome| return outcome;
                 },
                 .x64_halt => {
                     const interrupts_on = exit.vp_context.rflags & boot.rflags.interrupts_enabled != 0;
-                    return if (interrupts_on) .idle else .halted;
+                    if (!interrupts_on) return .halted;
+                    // Waiting for an interrupt. With the hypervisor's local
+                    // APIC, its timer will deliver one: just keep running.
+                    // (Recent Windows versions handle this inside the
+                    // hypervisor and never send this exit.)
+                    if (self.local_apic) continue;
+                    return .idle;
                 },
+                .x64_apic_eoi => {},
                 .unrecoverable_exception => return .reset,
                 .canceled => return .timed_out,
                 .memory_access => {
@@ -236,6 +280,7 @@ pub const Vm = struct {
         exit: whp.RunVpExitContext,
         out: *std.Io.Writer,
         devices: *Devices,
+        now_ns: u64,
         result: *RunResult,
     ) !?Outcome {
         const access = exit.details.io_port_access;
@@ -251,7 +296,7 @@ pub const Vm = struct {
 
         if (access.isWrite()) {
             const value: u32 = @truncate(access.rax);
-            switch (devices.write(access.port_number, size, value)) {
+            switch (devices.write(access.port_number, size, value, now_ns)) {
                 .nothing => {},
                 .print => |char| {
                     try out.writeByte(char);
@@ -264,7 +309,7 @@ pub const Vm = struct {
         } else {
             // `in` puts the value in AL, AX or EAX. Writing EAX clears the
             // upper half of RAX, like the real instruction does.
-            const value = devices.read(access.port_number, size);
+            const value = devices.read(access.port_number, size, now_ns);
             const rax: u64 = switch (size) {
                 1 => (access.rax & ~@as(u64, 0xFF)) | (value & 0xFF),
                 2 => (access.rax & ~@as(u64, 0xFFFF)) | (value & 0xFFFF),

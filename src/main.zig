@@ -1,4 +1,4 @@
-//! ws: the workspace engine, version 0.1.0.
+//! ws: the workspace engine, version 0.2.0.
 //!
 //! Commands so far:
 //!   ws check                     Is the Windows Hypervisor Platform available?
@@ -26,7 +26,7 @@ comptime {
 }
 
 const usage =
-    \\ws - workspace engine (0.1.0)
+    \\ws - workspace engine (0.2.0)
     \\
     \\usage:
     \\  ws check                    check that the Windows Hypervisor Platform is available
@@ -43,12 +43,12 @@ const usage =
     \\options for boot:
     \\  --memory-mib N              guest RAM in MiB (default 256)
     \\  --cmdline "..."             replace the kernel command line
-    \\  --append "..."              add to the default kernel command line
+    \\  --append "..."              add to the kernel command line
     \\
     \\exit codes of run and boot:
     \\  0-255  the guest's own exit code (built-in programs)
     \\  124    the guest ran past its time limit
-    \\  125    the guest went idle, waiting for an interrupt ws can't deliver yet
+    \\  125    the guest went idle, waiting for an interrupt that can't arrive
     \\  126    the guest's CPU reset (Linux does this to reboot after a panic)
     \\
 ;
@@ -233,7 +233,7 @@ fn runProgram(io: std.Io, out: *std.Io.Writer, options: Options) !u8 {
     // 1. An empty VM with 2 MiB of RAM.
     const memory_size = boot.layout.program_memory_size;
     try out.print("[ws] creating VM: 1 CPU, {d} MiB RAM\n", .{memory_size / (1024 * 1024)});
-    var vm = try Vm.create(&api, memory_size);
+    var vm = try Vm.create(&api, .{ .memory_size = memory_size });
     defer vm.destroy();
 
     // 2. What 64-bit mode needs in memory: the GDT and page tables.
@@ -274,12 +274,23 @@ fn bootLinux(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, options:
         kernel.versionMinor(),
     });
 
-    const cmdline = if (options.cmdline) |custom|
-        custom
-    else if (options.append) |extra|
-        try std.fmt.allocPrint(arena, "{s} {s}", .{ linux.default_cmdline, extra })
-    else
-        linux.default_cmdline;
+    const api = try loadWhp(out);
+
+    // Timer interrupts come from the hypervisor's imitation of the CPU's
+    // local interrupt controller (APIC). Older Windows versions lack it.
+    const local_apic = (try whp.features(&api)).local_apic_emulation;
+    if (!local_apic) {
+        try out.writeAll("[ws] warning: this Windows version can't imitate the local APIC, so Linux\n" ++
+            "     won't get timer interrupts and will stop early. Updating Windows may help.\n");
+    }
+
+    var cmdline: []const u8 = options.cmdline orelse linux.default_cmdline;
+    if (options.cmdline == null and !local_apic) {
+        cmdline = try std.fmt.allocPrint(arena, "{s} {s}", .{ cmdline, linux.no_local_apic_option });
+    }
+    if (options.append) |extra| {
+        cmdline = try std.fmt.allocPrint(arena, "{s} {s}", .{ cmdline, extra });
+    }
 
     const memory_size = @as(u64, options.memory_mib) * 1024 * 1024;
     if (memory_size > boot.layout.identity_mapped) {
@@ -294,11 +305,12 @@ fn bootLinux(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, options:
         return exit_code.usage_error;
     }
 
-    const api = try loadWhp(out);
-
     // 1. An empty VM.
-    try out.print("[ws] creating VM: 1 CPU, {d} MiB RAM\n", .{options.memory_mib});
-    var vm = try Vm.create(&api, @intCast(memory_size));
+    try out.print("[ws] creating VM: 1 CPU, {d} MiB RAM, local APIC {s}\n", .{
+        options.memory_mib,
+        if (local_apic) "on (timer interrupts)" else "off",
+    });
+    var vm = try Vm.create(&api, .{ .memory_size = @intCast(memory_size), .local_apic = local_apic });
     defer vm.destroy();
 
     // 2. GDT and page tables for 64-bit mode.
@@ -321,7 +333,11 @@ fn bootLinux(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, options:
 // ---------------------------------------------------------------------------
 
 fn runAndReport(io: std.Io, out: *std.Io.Writer, vm: *Vm, options: Options) !u8 {
-    var devices: Devices = .{ .trace = if (options.trace_io) out else null };
+    var devices: Devices = .{
+        .trace = if (options.trace_io) out else null,
+        // The clock chip counts from the host's current time.
+        .unix_time_at_start = std.Io.Clock.real.now(io).toSeconds(),
+    };
 
     try out.print("[ws] running, time limit {d} ms. Guest output follows:\n\n", .{options.timeout_ms});
     try out.flush();
@@ -340,7 +356,7 @@ fn runAndReport(io: std.Io, out: *std.Io.Writer, vm: *Vm, options: Options) !u8 
         },
         .idle => blk: {
             try out.writeAll("[ws] guest went idle: it's waiting for an interrupt (probably a timer tick),\n" ++
-                "     and ws can't deliver interrupts yet\n");
+                "     but the local APIC is off, so none can arrive\n");
             break :blk exit_code.idle;
         },
         .reset => blk: {

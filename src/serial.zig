@@ -1,3 +1,31 @@
+//! An imitation of the 16550 UART, the serial chip behind COM1 on every PC.
+//!
+//! Linux doesn't just write bytes to the serial port. Its driver first
+//! checks that a real chip is there: it reads status registers, writes and
+//! reads back a scratch register, turns on "loopback" mode to see its own
+//! signals echoed, and looks at FIFO bits to work out the chip model. We
+//! answer the way a real 16550A would, so Linux trusts the port and prints
+//! its log to it.
+//!
+//! The chip has 8 registers at consecutive I/O ports (0x3F8-0x3FF for COM1).
+//! What a port means depends on whether it's read or written, and on the
+//! DLAB bit ("divisor latch access") in the line control register:
+//!
+//!   offset  read                     write
+//!   ------  -----------------------  -------------------------
+//!   0       receive buffer           transmit (DLAB=1: divisor low)
+//!   1       interrupt enable         interrupt enable (DLAB=1: divisor high)
+//!   2       interrupt identification FIFO control
+//!   3       line control             line control
+//!   4       modem control            modem control
+//!   5       line status              -
+//!   6       modem status             -
+//!   7       scratch                  scratch
+//!
+//! What we don't imitate yet: receiving input (typing into the guest) and
+//! interrupts. Linux works without both by checking the status register in
+//! a loop before each byte it sends.
+
 const std = @import("std");
 
 pub const com1_base: u16 = 0x3F8;
@@ -94,13 +122,13 @@ test "line status always says ready to send" {
     try std.testing.expect(uart.read(com1_base + 5) & lsr_transmit_holding_empty != 0);
 }
 
-test "divisor latch: some ports, different registers" {
+test "divisor latch: same ports, different registers" {
     var uart: Uart = .{};
     _ = uart.write(com1_base + 3, lcr_divisor_latch); // DLAB on
-    try std.testing.expectEqual(@as(?u8, null), uart.write(com1_base, 0x01)); // not a character.
+    try std.testing.expectEqual(@as(?u8, null), uart.write(com1_base, 0x01)); // not a character
     _ = uart.write(com1_base + 1, 0x00);
-    try std.testing.expectEqual(@as(u16, 1), uart.divisor); // 115200 baud.
-    _ = uart.write(com1_base + 3, 0x03); // DLAB off, 8 data bits.
+    try std.testing.expectEqual(@as(u16, 1), uart.divisor); // 115200 baud
+    _ = uart.write(com1_base + 3, 0x03); // DLAB off, 8 data bits
     try std.testing.expectEqual(@as(?u8, 'x'), uart.write(com1_base, 'x'));
 }
 
@@ -110,11 +138,12 @@ test "scratch register keeps what was written" {
     try std.testing.expectEqual(@as(u8, 0xA5), uart.read(com1_base + 7));
 }
 
-test "loopback mirrors control into modem status" {
+test "loopback mirrors modem control into modem status" {
     var uart: Uart = .{};
     // Linux's check: loopback + OUT2 + RTS, expect DCD + CTS back.
     _ = uart.write(com1_base + 4, mcr_loopback | 0x08 | 0x02);
     try std.testing.expectEqual(@as(u8, 0x80 | 0x10), uart.read(com1_base + 6) & 0xF0);
+    // Characters sent in loopback mode are not printed.
     try std.testing.expectEqual(@as(?u8, null), uart.write(com1_base, 'z'));
 }
 
