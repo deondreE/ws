@@ -9,6 +9,6 @@
         "build.zig.zon",
         "src",
         "LICENSE",
-        "Readme.md",
+        "README.md",
     },
 }
