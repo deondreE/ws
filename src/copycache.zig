@@ -23,7 +23,7 @@
 //!   <cache>/<copy id>-<fingerprint>.cpio      the fragment
 //!   <cache>/<copy id>-<fingerprint>.manifest  what's in it, one line per file:
 //!                                             "<size> <mtime ns> <guest path>"
-
+//! See bottom of file for license notice.
 const std = @import("std");
 const builtin = @import("builtin");
 const initramfs = @import("initramfs.zig");
@@ -564,3 +564,10 @@ test "without a cache everything is read; a missing path is reported" {
     try testing.expectError(error.CopyFailed, prepare(testing.io, arena, &.{.{ .host = missing, .guest = "/x" }}, .{}, &stats, &failure));
     try testing.expectEqualStrings(missing, failure.?.path);
 }
+
+// This file is part of WS.
+// // // This program is free software: you can redistribute it and/or modify
+// // it under the terms of the GNU General Public License as published by
+// // the Free Software Foundation, either version 2 of the License, or // (at your option) any later version.
+// // See the LICENSE file in the project root for the full license text.
+// // // SPDX-License-Identifier: GPL-2.0-or-later

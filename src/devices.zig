@@ -295,3 +295,10 @@ test "a typed key reaches the serial chip and raises IRQ 4" {
     try std.testing.expectEqual(@as(?u8, 0x34), devices.pic.acknowledge());
     try std.testing.expectEqual(@as(u32, 'a'), devices.read(Uart.com1_base, 1, 0));
 }
+
+// This file is part of WS.
+// // // This program is free software: you can redistribute it and/or modify
+// // it under the terms of the GNU General Public License as published by
+// // the Free Software Foundation, either version 2 of the License, or // (at your option) any later version.
+// // See the LICENSE file in the project root for the full license text.
+// // // SPDX-License-Identifier: GPL-2.0-or-later

@@ -22,6 +22,7 @@
 //! Linux's 64-bit boot protocol asks for exactly this state, plus two
 //! details we follow everywhere: code segment selector 0x10, data segment
 //! selector 0x18.
+//! See bottom of file for license information
 
 const std = @import("std");
 const whp = @import("whp.zig");
@@ -351,3 +352,10 @@ test "boot structures don't overlap" {
     try std.testing.expect(layout.zero_page + page_size <= layout.code);
     try std.testing.expect(gdt_entries.len * 8 <= page_size);
 }
+
+// This file is part of WS.
+// // // This program is free software: you can redistribute it and/or modify
+// // it under the terms of the GNU General Public License as published by
+// // the Free Software Foundation, either version 2 of the License, or // (at your option) any later version.
+// // See the LICENSE file in the project root for the full license text.
+// // // SPDX-License-Identifier: GPL-2.0-or-later

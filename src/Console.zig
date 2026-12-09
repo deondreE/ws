@@ -14,11 +14,7 @@
 //!
 //! Ctrl-] quits ws, like telnet. Ctrl-C goes to the guest.
 //!
-//! Fixed in 0.4: the key thread can't be stopped while it waits for a key,
-//! so it used to outlive the run and write into a queue on a stack frame
-//! that was gone, then "wake" a VM that had been destroyed. Now everything
-//! it touches lives for the whole process, and `restore` disconnects it
-//! from the VM before the VM goes away.
+//! See bottom of file for license notice.
 
 const std = @import("std");
 const kernel32 = @import("kernel32.zig");
@@ -227,3 +223,10 @@ test "input queue: refuses bytes when full" {
     _ = queue.pop();
     try std.testing.expect(queue.push('y'));
 }
+
+// This file is part of WS.
+// // // This program is free software: you can redistribute it and/or modify
+// // it under the terms of the GNU General Public License as published by
+// // the Free Software Foundation, either version 2 of the License, or // (at your option) any later version.
+// // See the LICENSE file in the project root for the full license text.
+// // // SPDX-License-Identifier: GPL-2.0-or-later

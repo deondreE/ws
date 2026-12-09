@@ -122,3 +122,10 @@ fn unixNanoseconds(time: FILETIME) i96 {
     const ticks_1601_to_1970: i96 = 116_444_736_000_000_000;
     return (ticks - ticks_1601_to_1970) * 100;
 }
+
+// This file is part of WS.
+// // // This program is free software: you can redistribute it and/or modify
+// // it under the terms of the GNU General Public License as published by
+// // the Free Software Foundation, either version 2 of the License, or // (at your option) any later version.
+// // See the LICENSE file in the project root for the full license text.
+// // // SPDX-License-Identifier: GPL-2.0-or-later
