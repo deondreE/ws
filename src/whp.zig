@@ -13,10 +13,8 @@
 const std = @import("std");
 const kernel32 = @import("kernel32.zig");
 
-/// Windows error code. Negative means failure.
 pub const HRESULT = i32;
 
-/// Opaque handle to a VM ("partition" in Hyper-V terms).
 pub const Partition = *opaque {};
 
 pub const CapabilityCode = enum(u32) {
@@ -82,16 +80,19 @@ pub const Register = enum(u32) {
     cr4 = 0x1F,
     // Extended Feature Enable Register: holds the "long mode" switch
     efer = 0x2001,
+    // Interrupt delivery (new in 0.3)
+    /// Without the hypervisor's local APIC: the interrupt to deliver next.
     pending_interruption = 0x8000_0000,
+    /// With the local APIC: an interrupt to hand to the CPU as soon as it can take one.
     pending_event = 0x8000_0002,
     /// Ask for an `x64_interrupt_window` exit when the CPU can take one.
     deliverability_notifications = 0x8000_0004,
+    /// Wether the CPU is asleep in `hlt` (see `Activity State`).
+    internal_activity_state = 0x8000_0005,
     _,
 };
 
 /// The attribute bits of a segment, as the hypervisor stores them.
-/// These are the same bits as in a GDT entry (see boot.zig), packed into
-/// 16 bits. `packed struct` lets us name each bit instead of using masks.
 pub const SegmentAttributes = packed struct(u16) {
     /// For code: 0xB = execute/read, accessed. For data: 0x3 = read/write, accessed.
     segment_type: u4,
@@ -126,30 +127,40 @@ pub const TableRegister = extern struct {
     base: u64,
 };
 
-/// A 128-bit register value with `value` in the low half and zeros above,
-/// for registers whose upper half is reserved.
-pub fn low64(value: u64) RegisterValue {
-    var result: RegisterValue = .{ .reg128 = @splat(0) };
-    result.reg64 = value;
-    return result;
-}
-
 /// A value for the `pending_event` register: deliver interrupt `vector`
 /// as if the classic interrupt controller (8259 PIC) had signalled it
-/// ("ExtInt"), the way PC interrupts reach the CPU in virtual-wire mode.
 pub fn extIntEvent(vector: u8) RegisterValue {
     const event_pending: u64 = 1;
     const type_ext_int: u64 = 5; // WHvX64PendingEventExtInt
     return low64(event_pending | (type_ext_int << 1) | (@as(u64, vector) << 8));
 }
 
+/// A value for the `pending_interruption` register (used when the local
+/// APIC is off): deliver external interrupt `vector`.
 pub fn pendingInterruption(vector: u8) RegisterValue {
-    const pending: u64 = 1;
-    return low64(pending | (@as(u64, vector)) << 16);
+    const pending: u64 = 1; // type 0 = external interrupt
+    return low64(pending | (@as(u64, vector) << 16));
 }
+
+/// The `internal_acitivity_state` register (WHV_INTERNAL_ACTIVITY_REGISTER)
+pub const ActivityState = packed struct(u64) {
+    startup_suspend: bool,
+    /// The CPU executed `hlt` and sleeps until an interrupt wakes it.
+    halt_suspend: bool,
+    idle_startup: bool,
+    reserved: u61,
+};
 
 pub fn interruptNotification() RegisterValue {
     return low64(1 << 1);
+}
+
+/// A 128-bit register value with `value` in the low half and zeros above,
+/// for registers whose upper half is reserved.
+pub fn low64(value: u64) RegisterValue {
+    var result: RegisterValue = .{ .reg128 = @splat(0) };
+    result.reg64 = value;
+    return result;
 }
 
 /// One register value. Always 16 bytes and 16-byte aligned.
@@ -163,7 +174,6 @@ pub const RegisterValue = extern union {
     table: TableRegister,
 };
 
-/// VM exits: why WHvRunVirtualProcessor returned
 pub const ExitReason = enum(u32) {
     none = 0x0000_0000,
     memory_access = 0x0000_0001,
@@ -198,7 +208,8 @@ pub const VpExitContext = extern struct {
         return @truncate(self.instruction_length_and_cr8);
     }
 
-    pub fn interruptPending(self: VpExitContext) bool {
+    /// An interrupt we handed over hasn't been delivered yet.
+    pub fn interruptionPending(self: VpExitContext) bool {
         return self.execution_state & (1 << 6) != 0;
     }
 };
@@ -345,13 +356,14 @@ pub fn load() LoadError!Api {
     return api;
 }
 
+/// Turns a failed HRESULT into a Zig error, printing which call failed.
+/// Asks the hypervisor how fast the guest's timestamp counter runs (Hz).
 pub fn processorClockFrequency(api: *const Api) error{WhpCallFailed}!u64 {
     var hz: u64 = 0;
-    try check(api.WHvGetCapability(.processor_clock_frequency, &hz, @sizeOf(u64), null), "WHvGetCapability");
+    try check(api.WHvGetCapability(.processor_clock_frequency, &hz, @sizeOf(u64), null), "WHvGetCapability(clock frequency)");
     return hz;
 }
 
-/// Turns a failed HRESULT into a Zig error, printing which call failed.
 /// Asks the hypervisor which optional features it has.
 pub fn features(api: *const Api) error{WhpCallFailed}!Features {
     var value: Features = @bitCast(@as(u64, 0));
@@ -376,4 +388,5 @@ comptime {
     std.debug.assert(@sizeOf(MemoryAccessContext) == 40);
     std.debug.assert(@sizeOf(RunVpExitContext) == 224);
     std.debug.assert(@offsetOf(RunVpExitContext, "details") == 48);
+    std.debug.assert(@as(u64, @bitCast(ActivityState{ .startup_suspend = false, .halt_suspend = true, .idle_startup = false, .reserved = 0 })) == 2);
 }

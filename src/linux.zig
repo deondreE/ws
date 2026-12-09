@@ -33,6 +33,9 @@ const header = struct {
     const magic = 0x202; // "HdrS"
     const version = 0x206; // u16: boot protocol version, e.g. 0x020F = 2.15
     const type_of_loader = 0x210; // u8: which bootloader we are
+    const ramdisk_image = 0x218; // u32: where the initramfs is (new in 0.3)
+    const ramdisk_size = 0x21C; // u32: how big it is
+    const initrd_addr_max = 0x22C; // u32: highest address the initramfs may end at
     const cmd_line_ptr = 0x228; // u32: address of the command line
     const relocatable_kernel = 0x234; // u8: can be loaded at other addresses
     const xloadflags = 0x236; // u16: bit 0 = has the 64-bit entry point
@@ -44,6 +47,8 @@ const header = struct {
 /// Offsets in the zero page outside the setup header.
 const zero_page = struct {
     const size = 4096;
+    const ext_ramdisk_image = 0x0C0; // u32: high 32 bits of the initramfs address
+    const ext_ramdisk_size = 0x0C4; // u32: high 32 bits of its size
     const ext_cmd_line_ptr = 0x0C8; // u32: high 32 bits of the command-line address
     const e820_entries = 0x1E8; // u8: number of memory-map entries
     const e820_table = 0x2D0; // array of 20-byte entries
@@ -62,13 +67,28 @@ pub const default_cmdline =
     "earlyprintk=serial,ttyS0,115200 " ++ // ...including the earliest messages
     "nokaslr " ++ // load at a predictable address
     "noapic " ++ // no I/O APIC (the board-level interrupt router) yet
+    "i8042.nokbd i8042.noaux " ++ // no PS/2 keyboard or mouse: don't probe for them
     "lpj=5000000 " ++ // skip delay-loop calibration
     "tsc=reliable " ++ // trust the CPU's timestamp counter
     "panic=-1 reboot=t"; // on panic, reset the CPU at once so ws can report it
 
+/// Added when running a command (new in 0.4): only emergencies from the
+/// kernel, so the terminal shows the command's own output, like Docker.
+pub const quiet_option = "quiet loglevel=1";
+
 /// Added when the hypervisor can't imitate the local APIC, so Linux
 /// doesn't go looking for one.
 pub const no_local_apic_option = "nolapic";
+
+/// Added with the CPU's timestamp-counter speed in kHz (new in 0.3).
+///
+/// Linux normally measures that speed against the PC timer chip, but its
+/// measurement expects each read of the timer to take a few microseconds.
+/// In a VM every read is a trip out of the guest to ws and back, so the
+/// measurement fails ("tsc: Unable to calibrate against PIT"). The
+/// hypervisor knows the speed, so ws passes it on. Kernels from mid-2020
+/// onward (5.8+) understand this option; older ones ignore it.
+pub const tsc_option = "tsc_early_khz=";
 
 pub const ParseError = error{
     FileTooSmall,
@@ -88,6 +108,7 @@ pub const Kernel = struct {
     relocatable: bool,
     pref_address: u64,
     init_size: u32,
+    initrd_addr_max: u32,
     cmdline_size: u32,
 
     pub fn protectedModeKernel(self: Kernel) []const u8 {
@@ -138,11 +159,23 @@ pub fn parse(file: []const u8) ParseError!Kernel {
         .relocatable = file[header.relocatable_kernel] != 0,
         .pref_address = read(u64, file, header.pref_address),
         .init_size = read(u32, file, header.init_size),
+        .initrd_addr_max = read(u32, file, header.initrd_addr_max),
         .cmdline_size = read(u32, file, header.cmdline_size),
     };
 }
 
 pub const LoadError = error{ NotEnoughMemory, CommandLineTooLong };
+
+pub const LoadOptions = struct {
+    cmdline: []const u8,
+    /// A startup file system (initramfs.zig builds one), or null for none.
+    initrd: ?[]const u8 = null,
+    /// Or one the caller already put in guest memory, at an address from
+    /// `initrdAddress` (0.4.3: --copy reads cached files straight there).
+    initrd_placed: ?Placed = null,
+};
+
+pub const Placed = struct { address: u64, size: u64 };
 
 /// One region of the memory map we give Linux.
 pub const MemoryRegion = struct {
@@ -165,7 +198,8 @@ pub fn memoryMap(memory_size: u64) [2]MemoryRegion {
 
 /// Loads `kernel` into guest memory with `cmdline`, and returns where and
 /// how to start the CPU.
-pub fn load(memory: []u8, kernel: Kernel, cmdline: []const u8) LoadError!boot.Start {
+pub fn load(memory: []u8, kernel: Kernel, options: LoadOptions) LoadError!boot.Start {
+    const cmdline = options.cmdline;
     if (kernel.memoryNeeded() > memory.len) return error.NotEnoughMemory;
     if (cmdline.len > kernel.cmdline_size) return error.CommandLineTooLong;
 
@@ -198,8 +232,37 @@ pub fn load(memory: []u8, kernel: Kernel, cmdline: []const u8) LoadError!boot.St
         write(u32, page, entry + 16, @backingInt(region.kind));
     }
 
-    // 4. Where the CPU starts.
+    // 4. The initramfs, if any: as high in RAM as allowed, out of the way of
+    //    the kernel as it decompresses itself.
+    if (options.initrd) |initrd| {
+        const address = try initrdAddress(memory.len, kernel, initrd.len);
+        @memcpy(memory[@intCast(address)..][0..initrd.len], initrd);
+        write(u32, page, header.ramdisk_image, @truncate(address));
+        write(u32, page, header.ramdisk_size, @truncate(initrd.len));
+        write(u32, page, zero_page.ext_ramdisk_image, @truncate(address >> 32));
+        write(u32, page, zero_page.ext_ramdisk_size, @truncate(@as(u64, initrd.len) >> 32));
+    }
+
+    if (options.initrd_placed) |placed| {
+        write(u32, page, header.ramdisk_image, @truncate(placed.address));
+        write(u32, page, header.ramdisk_size, @truncate(placed.size));
+        write(u32, page, zero_page.ext_ramdisk_image, @truncate(placed.address >> 32));
+        write(u32, page, zero_page.ext_ramdisk_size, @truncate(placed.size >> 32));
+    }
+
+    // 5. Where the CPU starts.
     return .{ .entry = load_address + entry_offset_64, .rsi = boot.layout.zero_page };
+}
+
+/// Where to put an initramfs of `size` bytes: the highest page-aligned
+/// address where it ends below both the end of RAM and the kernel's
+/// `initrd_addr_max` limit, and above the kernel's working area.
+pub fn initrdAddress(memory_size: usize, kernel: Kernel, size: usize) LoadError!u64 {
+    const limit = @min(@as(u64, memory_size), @as(u64, kernel.initrd_addr_max) + 1);
+    if (size > limit) return error.NotEnoughMemory;
+    const address = std.mem.alignBackward(u64, limit - size, 4096);
+    if (address < kernel.memoryNeeded()) return error.NotEnoughMemory;
+    return address;
 }
 
 fn read(comptime T: type, bytes: []const u8, offset: usize) T {
@@ -209,6 +272,10 @@ fn read(comptime T: type, bytes: []const u8, offset: usize) T {
 fn write(comptime T: type, bytes: []u8, offset: usize, value: T) void {
     std.mem.writeInt(T, bytes[offset..][0..@sizeOf(T)], value, .little);
 }
+
+// ---------------------------------------------------------------------------
+// Tests, using a fake kernel file with just a setup header.
+// ---------------------------------------------------------------------------
 
 fn fakeKernel(allocator: std.mem.Allocator) ![]u8 {
     const file = try allocator.alloc(u8, 8 * 512);
@@ -224,6 +291,7 @@ fn fakeKernel(allocator: std.mem.Allocator) ![]u8 {
     write(u32, file, header.cmdline_size, 0x7FF);
     write(u64, file, header.pref_address, 0x100_0000);
     write(u32, file, header.init_size, 0x40_0000);
+    write(u32, file, header.initrd_addr_max, 0x7FFF_FFFF);
     file[5 * 512] = 0x90; // first byte of the "protected-mode kernel"
     return file;
 }
@@ -253,7 +321,7 @@ test "load fills in the zero page" {
     defer std.testing.allocator.free(memory);
     @memset(memory, 0);
 
-    const start = try load(memory, kernel, "console=ttyS0");
+    const start = try load(memory, kernel, .{ .cmdline = "console=ttyS0", .initrd = "INITRD" });
     try std.testing.expectEqual(@as(u64, 0x100_0200), start.entry);
     try std.testing.expectEqual(boot.layout.zero_page, start.rsi);
 
@@ -265,6 +333,12 @@ test "load fills in the zero page" {
     try std.testing.expectEqual(@as(u64, 0x10_0000), read(u64, page, zero_page.e820_table + 20));
     try std.testing.expectEqualStrings("console=ttyS0", std.mem.sliceTo(memory[boot.layout.cmdline..], 0));
     try std.testing.expectEqual(@as(u8, 0x90), memory[0x100_0000]);
+
+    // The initramfs sits at the top of the 32 MiB, page-aligned.
+    const initrd_at = read(u32, page, header.ramdisk_image);
+    try std.testing.expectEqual(@as(u32, 32 * 1024 * 1024 - 4096), initrd_at);
+    try std.testing.expectEqual(@as(u32, 6), read(u32, page, header.ramdisk_size));
+    try std.testing.expectEqualStrings("INITRD", memory[initrd_at..][0..6]);
 }
 
 test "load refuses a VM that's too small" {
@@ -272,5 +346,5 @@ test "load refuses a VM that's too small" {
     defer std.testing.allocator.free(file);
     const kernel = try parse(file);
     var memory: [64 * 1024]u8 = undefined;
-    try std.testing.expectError(error.NotEnoughMemory, load(&memory, kernel, ""));
+    try std.testing.expectError(error.NotEnoughMemory, load(&memory, kernel, .{ .cmdline = "" }));
 }

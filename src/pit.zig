@@ -96,7 +96,10 @@ const Channel = struct {
         self.started_ns = if (gate) now_ns else null;
     }
 };
+
 const Pit = @This();
+
+// The chip's state: these fields are the struct -----------------------------
 
 channels: [3]Channel = .{ .{}, .{}, .{} },
 /// Port 0x61 bit 0: channel 2's gate (counting allowed).
@@ -105,7 +108,8 @@ gate2: bool = false,
 speaker: bool = false,
 /// Port 0x61 bit 4 flips on every read. Old code uses it as a delay.
 refresh_toggle: bool = false,
-
+/// How many channel-0 interrupts the guest has been given since the
+/// count was loaded. See `takeTimerInterrupt`.
 timer_interrupts_taken: u64 = 0,
 
 pub fn owns(port: u16) bool {
@@ -192,13 +196,14 @@ pub fn read(self: *Pit, port: u16, now_ns: u64) u8 {
         },
     }
 }
+// Timer interrupts (new in 0.3) ------------------------------------------------
 
-// Timer interrupts
+/// Channel 0's output drives IRQ 0, the classic PC timer interrupt.
 pub const timer_irq: u4 = 0;
 
-/// Will channel 0 interrupt again? True while it counts in a  periodic
-/// mode, or in a one-shot that hasen't fired yet. (Linux stops the
-/// PIT by loading a one-shot count, so this goes false once it fires).
+/// Will channel 0 interrupt again? True while it counts in a periodic
+/// mode, or in a one-shot mode that hasn't fired yet. (Linux stops the
+/// PIT by loading a one-shot count, so this goes false once it fires.)
 pub fn timerArmed(self: *const Pit) bool {
     const channel = &self.channels[0];
     if (channel.started_ns == null) return false;
@@ -208,10 +213,25 @@ pub fn timerArmed(self: *const Pit) bool {
     };
 }
 
+/// When channel 0 will next interrupt, in nanoseconds since the run
+/// started, or null if it won't (new in 0.3.1). The VM's ticker thread
+/// sleeps until then, so timer interrupts arrive on time.
+pub fn nextTimerInterruptNs(self: *const Pit) ?u64 {
+    const channel = &self.channels[0];
+    const start = channel.started_ns orelse return null;
+    const ticks_until: u64 = switch (channel.mode) {
+        2, 3, 6, 7 => (self.timer_interrupts_taken + 1) * channel.reload,
+        else => if (self.timer_interrupts_taken == 0) channel.reload else return null,
+    };
+    // Round up, so we never wake before the interrupt is due.
+    const ns = (@as(u128, ticks_until) * std.time.ns_per_s + frequency_hz - 1) / frequency_hz;
+    return start + @as(u64, @intCast(ns));
+}
+
 /// Has channel 0 produced a new interrupt since the last call? In the
 /// periodic modes it fires once per period; in mode 0 once, when the count
 /// runs out. Interrupts missed while the guest was busy are merged into
-/// one, as they would be one real hardware.
+/// one, as they would be on real hardware.
 pub fn takeTimerInterrupt(self: *Pit, now_ns: u64) bool {
     const channel = &self.channels[0];
     if (channel.started_ns == null) return false;
@@ -224,6 +244,10 @@ pub fn takeTimerInterrupt(self: *Pit, now_ns: u64) bool {
     self.timer_interrupts_taken = fired;
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Tests: the sequences Linux uses to measure the CPU's speed.
+// ---------------------------------------------------------------------------
 
 /// The moment `ticks` timer ticks have passed (rounded up to whole ns).
 fn afterTicks(ticks: u64) u64 {
@@ -294,6 +318,17 @@ test "channel 0 interrupts once per period" {
     try std.testing.expect(!pit.takeTimerInterrupt(1200 * std.time.ns_per_us)); // same period
     try std.testing.expect(pit.takeTimerInterrupt(5 * std.time.ns_per_ms)); // missed ones merge
     try std.testing.expect(pit.timerArmed()); // periodic: keeps going
+}
+
+test "the next timer interrupt is one period ahead" {
+    var pit: Pit = .{};
+    pit.write(0x43, 0x34, 0); // channel 0, mode 2
+    pit.write(0x40, 0x9C, 0);
+    pit.write(0x40, 0x2E, 0); // 11932 ticks: 10 ms
+    const first = pit.nextTimerInterruptNs().?;
+    try std.testing.expect(first >= 10 * std.time.ns_per_ms and first < 10 * std.time.ns_per_ms + 1000);
+    try std.testing.expect(pit.takeTimerInterrupt(first));
+    try std.testing.expect(pit.nextTimerInterruptNs().? > first);
 }
 
 test "a one-shot count disarms the timer once it fires" {

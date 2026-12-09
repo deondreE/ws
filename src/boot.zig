@@ -13,7 +13,7 @@
 //!
 //!   2. Page tables: a 4-level map from the addresses a program uses
 //!      ("virtual") to real memory ("physical"). 64-bit mode can't run
-//!      without paging. We map the first 1 GiB 1:1, so virtual address X is
+//!      without paging. We map the first 4 GiB 1:1, so virtual address X is
 //!      physical address X, and nothing surprising happens.
 //!
 //!   3. Control registers: switches that turn on protected mode, paging,
@@ -32,29 +32,42 @@ const whp = @import("whp.zig");
 ///   0x0000_1000  GDT
 ///   0x0000_2000  page table level 4 (PML4)
 ///   0x0000_3000  page table level 3 (PDPT)
-///   0x0000_4000  page table level 2 (PD)
-///   0x0000_5000  stack (grows down from 0x6000)
-///   0x0000_7000  Linux "zero page" (boot settings), see linux.zig
-///   0x0000_8000  built-in guest program, see guest.zig
+///   0x0000_4000  page tables level 2 (PD), one per GiB, four pages
+///   0x0000_8000  stack (grows down from 0x9000)
+///   0x0000_9000  Linux "zero page" (boot settings), see linux.zig
+///   0x0000_A000  built-in guest program, see guest.zig
 ///   0x0002_0000  Linux command line
 ///   0x0100_0000  Linux kernel (16 MiB), see linux.zig
-///   0x4000_0000  end of the identity-mapped range (1 GiB)
+///   0xC000_0000  most RAM a VM can have (3 GiB), see `max_memory`
+///   0x1_0000_0000 end of the identity-mapped range (4 GiB)
+///
+/// Changed in 0.4: one PD mapped 1 GiB, which capped guests at 1 GiB of
+/// RAM. Four PDs map 4 GiB, so the structures after them moved up.
 pub const layout = struct {
     pub const gdt: u64 = 0x1000;
     pub const pml4: u64 = 0x2000;
     pub const pdpt: u64 = 0x3000;
     pub const pd: u64 = 0x4000;
-    pub const stack_top: u64 = 0x6000;
-    pub const zero_page: u64 = 0x7000;
-    pub const code: u64 = 0x8000;
+    pub const pd_count = 4;
+    pub const stack_top: u64 = 0x9000;
+    pub const zero_page: u64 = 0x9000;
+    pub const code: u64 = 0xA000;
     pub const cmdline: u64 = 0x2_0000;
     /// The page tables map this much, whatever the VM's RAM size.
-    pub const identity_mapped: u64 = 1024 * 1024 * 1024;
+    pub const identity_mapped: u64 = pd_count * 1024 * 1024 * 1024;
+    /// The most RAM a VM gets. On a PC the top of the first 4 GiB belongs
+    /// to devices (the local APIC sits at 0xFEE0_0000), so RAM stops at
+    /// 3 GiB. More would have to continue above 4 GiB.
+    pub const max_memory: u64 = 3 * 1024 * 1024 * 1024;
     /// RAM for the small built-in programs.
     pub const program_memory_size: u64 = 2 * 1024 * 1024;
 };
 
 const page_size = 4096;
+
+// ---------------------------------------------------------------------------
+// 1. Segments and the GDT
+// ---------------------------------------------------------------------------
 
 /// One segment, described once. Both forms the CPU needs are derived from
 /// this: the 8-byte GDT entry in memory, and the register value the
@@ -153,6 +166,10 @@ fn writeGdt(memory: []u8) void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 2. Page tables
+// ---------------------------------------------------------------------------
+
 /// Bits in a page-table entry. The rest of an entry is the physical address
 /// of the next table (or of the memory itself, for a huge page).
 pub const page_flags = struct {
@@ -164,21 +181,25 @@ pub const page_flags = struct {
 
 const huge_page_size: u64 = 2 * 1024 * 1024;
 
-/// Maps virtual 0..1 GiB to physical 0..1 GiB:
+/// Maps virtual 0..4 GiB to physical 0..4 GiB:
 ///
-///   PML4[0] -> PDPT[0] -> PD[0..511], each a 2 MiB huge page
+///   PML4[0] -> PDPT[0..3] -> 4 PDs of 512 entries, each a 2 MiB huge page
 ///
 /// Mapping more than the VM has is fine: the guest only uses addresses the
 /// memory map says are RAM, and touching anything else causes a VM exit.
 fn writePageTables(memory: []u8) void {
-    for ([_]u64{ layout.pml4, layout.pdpt, layout.pd }) |table| {
+    for ([_]u64{ layout.pml4, layout.pdpt }) |table| {
         @memset(memory[@intCast(table)..][0..page_size], 0);
     }
     const flags = page_flags.present | page_flags.writable;
     writeU64(memory, layout.pml4, layout.pdpt | flags);
-    writeU64(memory, layout.pdpt, layout.pd | flags);
-    for (0..512) |i| {
-        writeU64(memory, layout.pd + i * 8, i * huge_page_size | flags | page_flags.huge);
+    for (0..layout.pd_count) |gib| {
+        const pd = layout.pd + gib * page_size;
+        writeU64(memory, layout.pdpt + gib * 8, pd | flags);
+        for (0..512) |i| {
+            const physical = (gib * 512 + i) * huge_page_size;
+            writeU64(memory, pd + i * 8, physical | flags | page_flags.huge);
+        }
     }
 }
 
@@ -308,7 +329,7 @@ test "selectors match the Linux 64-bit boot protocol" {
     try std.testing.expectEqual(@as(u16, 0x18), data_segment.selector); // __BOOT_DS
 }
 
-test "page tables map the first 1 GiB one-to-one" {
+test "page tables map the first 4 GiB one-to-one" {
     const memory = try std.testing.allocator.alloc(u8, layout.program_memory_size);
     defer std.testing.allocator.free(memory);
     @memset(memory, 0);
@@ -316,14 +337,17 @@ test "page tables map the first 1 GiB one-to-one" {
 
     try std.testing.expectEqual(@as(?u64, layout.code), translate(memory, layout.code));
     try std.testing.expectEqual(@as(?u64, 0x0123_4567), translate(memory, 0x0123_4567));
+    try std.testing.expectEqual(@as(?u64, 0x8765_4321), translate(memory, 0x8765_4321)); // in the third GiB
+    try std.testing.expectEqual(@as(?u64, 0xFEE0_0000), translate(memory, 0xFEE0_0000)); // local APIC
     const last = layout.identity_mapped - 1;
     try std.testing.expectEqual(@as(?u64, last), translate(memory, last));
     try std.testing.expectEqual(@as(?u64, null), translate(memory, layout.identity_mapped));
 }
 
 test "boot structures don't overlap" {
-    try std.testing.expect(layout.pd + page_size <= layout.stack_top);
+    try std.testing.expect(layout.pd + layout.pd_count * page_size + page_size <= layout.stack_top);
     try std.testing.expect(layout.stack_top <= layout.zero_page);
+    try std.testing.expect(layout.zero_page + page_size <= layout.cmdline);
     try std.testing.expect(layout.zero_page + page_size <= layout.code);
     try std.testing.expect(gdt_entries.len * 8 <= page_size);
 }

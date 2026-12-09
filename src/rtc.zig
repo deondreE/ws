@@ -22,6 +22,10 @@
 //!   0x0C      status C: interrupt flags
 //!   0x0D      status D: bit 7 = "the time is valid" (battery OK)
 //!   0x32      century
+//!
+//! Why this mattered: in 0.1.0 Linux read port 0x71 over a million times.
+//! It was waiting for the "update in progress" bit to clear before reading
+//! the time, and an empty port reads 0xFF, so the bit never cleared.
 
 const std = @import("std");
 
@@ -53,6 +57,8 @@ const status_a_value: u8 = 0x26;
 const status_d_valid: u8 = 1 << 7;
 
 const Rtc = @This();
+
+// The chip's state: these fields are the struct -----------------------------
 
 /// Which register port 0x71 reads and writes.
 selected: u8 = 0,
